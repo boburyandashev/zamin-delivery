@@ -1,0 +1,183 @@
+require('dotenv').config();
+const express = require('express');
+const pool = require('./db');
+const app = express();
+
+app.use(express.json());
+app.use(express.static('webapp'));
+
+// CORS
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Headers', 'Content-Type');
+  next();
+});
+
+// Mahsulotlar
+app.get('/api/products', async (req, res) => {
+  const { category, search } = req.query;
+  let query = `SELECT * FROM products WHERE is_active=true AND stock>0`;
+  const params = [];
+  if (category) { params.push(category); query += ` AND category=$${params.length}`; }
+  if (search) { params.push(`%${search}%`); query += ` AND name ILIKE $${params.length}`; }
+  query += ` ORDER BY category, name`;
+  const result = await pool.query(query, params);
+  res.json(result.rows);
+});
+
+// Kategoriyalar
+app.get('/api/categories', async (req, res) => {
+  const result = await pool.query(
+    `SELECT DISTINCT category FROM products WHERE is_active=true AND stock>0 ORDER BY category`
+  );
+  res.json(result.rows.map(r => r.category));
+});
+
+// Buyurtma berish
+app.post('/api/orders', async (req, res) => {
+  const { telegram_id, name, phone, address, lat, lon, items, payment } = req.body;
+  try {
+    // Mijozni saqlash
+    await pool.query(
+      `INSERT INTO clients (telegram_id, name, phone) VALUES ($1,$2,$3)
+       ON CONFLICT (telegram_id) DO UPDATE SET name=$2, phone=$3`,
+      [telegram_id, name, phone]
+    );
+    const client = await pool.query('SELECT id FROM clients WHERE telegram_id=$1', [telegram_id]);
+    const clientId = client.rows[0].id;
+
+    // Og'irlikni hisoblash
+    let totalWeight = 0;
+    let totalAmount = 0;
+    for (const item of items) {
+      const p = await pool.query('SELECT * FROM products WHERE id=$1', [item.id]);
+      if (p.rows.length) {
+        totalWeight += (p.rows[0].weight || 0) * item.qty;
+        totalAmount += Number(p.rows[0].price) * item.qty;
+      }
+    }
+
+    // Dostavka narxi
+    const deliveryFee = totalWeight > 20 ? 20000 : 10000;
+
+    // Buyurtma yaratish
+    const order = await pool.query(
+      `INSERT INTO orders (client_id, total_amount, delivery_fee, payment_method, delivery_address, delivery_lat, delivery_lon)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+      [clientId, totalAmount, deliveryFee, payment, address, lat||null, lon||null]
+    );
+    const orderId = order.rows[0].id;
+
+    // Mahsulotlar
+    for (const item of items) {
+      const p = await pool.query('SELECT * FROM products WHERE id=$1', [item.id]);
+      if (p.rows.length) {
+        await pool.query(
+          'INSERT INTO order_items (order_id,product_id,quantity,price) VALUES ($1,$2,$3,$4)',
+          [orderId, item.id, item.qty, p.rows[0].price]
+        );
+        await pool.query('UPDATE products SET stock=stock-$1 WHERE id=$2', [item.qty, item.id]);
+      }
+    }
+
+    // Admin va kuryerga xabar
+    const { Telegraf } = require('telegraf');
+    const adminBot = new Telegraf(process.env.ADMIN_BOT_TOKEN);
+    const kuryerBot = new Telegraf(process.env.KURYER_BOT_TOKEN);
+
+    const itemsText = items.map(i => `• ${i.name} × ${i.qty}`).join('\n');
+    const notify = `🆕 *Yangi buyurtma #${orderId}*\n\n👤 ${name}\n📞 ${phone}\n📍 ${address}\n\n${itemsText}\n\n💰 Mahsulot: ${totalAmount.toLocaleString()} so'm\n🚗 Dostavka: ${deliveryFee.toLocaleString()} so'm\n💵 Jami: ${(totalAmount+deliveryFee).toLocaleString()} so'm\n💳 ${payment}`;
+
+    const admins = await pool.query('SELECT telegram_id FROM admins');
+    for (const a of admins.rows) {
+      await adminBot.telegram.sendMessage(a.telegram_id, notify, { parse_mode: 'Markdown' });
+    }
+
+    require('./order-check').sendChecklist(orderId).catch(e=>console.error('checklist:',e.message));
+    res.json({ success: true, orderId, deliveryFee, totalAmount, total: totalAmount + deliveryFee });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Mahsulot rasmini Telegram'dan olib berish
+const photoCache = {};
+app.get('/api/photo/:id', async (req, res) => {
+  try {
+    const id = req.params.id;
+
+    // Keshdan tekshirish (1 soat)
+    if (photoCache[id] && Date.now() - photoCache[id].ts < 3600000) {
+      return res.redirect(photoCache[id].url);
+    }
+
+    const result = await pool.query('SELECT photo_id FROM products WHERE id=$1', [id]);
+    if (!result.rows.length || !result.rows[0].photo_id) {
+      return res.status(404).send('No photo');
+    }
+
+    const fileId = result.rows[0].photo_id;
+    const token = process.env.ADMIN_BOT_TOKEN;
+
+    const fileRes = await fetch(`https://api.telegram.org/bot${token}/getFile?file_id=${fileId}`);
+    const fileData = await fileRes.json();
+
+    if (!fileData.ok) {
+      console.error('getFile xato:', fileData);
+      return res.status(404).send('File not found');
+    }
+
+    const fileUrl = `https://api.telegram.org/file/bot${token}/${fileData.result.file_path}`;
+    photoCache[id] = { url: fileUrl, ts: Date.now() };
+
+    const imgRes = await fetch(fileUrl);
+    const buffer = Buffer.from(await imgRes.arrayBuffer());
+    res.set('Content-Type', 'image/jpeg');
+    res.set('Cache-Control', 'public, max-age=3600');
+    res.send(buffer);
+  } catch (err) {
+    console.error('Photo API xato:', err.message);
+    res.status(500).send('Error');
+  }
+});
+
+// Saqlangan manzilni olish
+app.get('/api/client/:telegram_id', async (req, res) => {
+  try {
+    const result = await pool.query(
+      'SELECT saved_address, saved_dom, saved_pod, saved_etaj, saved_kvart, phone, cashback_balance FROM clients WHERE telegram_id=$1',
+      [req.params.telegram_id]
+    );
+    res.json(result.rows[0] || {});
+  } catch(err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Manzilni saqlash
+app.post('/api/client/:telegram_id/address', async (req, res) => {
+  try {
+    const { dom, pod, etaj, kvart, address } = req.body;
+    await pool.query(
+      `UPDATE clients SET saved_address=$1, saved_dom=$2, saved_pod=$3, saved_etaj=$4, saved_kvart=$5 WHERE telegram_id=$6`,
+      [address, dom, pod, etaj, kvart, req.params.telegram_id]
+    );
+    res.json({ success: true });
+  } catch(err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Buyurtmalar tarixi
+app.get('/api/orders/:telegram_id', async (req, res) => {
+  const result = await pool.query(`
+    SELECT o.id, o.total_amount, o.delivery_fee, o.delivery_status, o.created_at
+    FROM orders o JOIN clients c ON c.id=o.client_id
+    WHERE c.telegram_id=$1 ORDER BY o.created_at DESC LIMIT 10
+  `, [req.params.telegram_id]);
+  res.json(result.rows);
+});
+
+const PORT = process.env.WEBAPP_PORT || 3001;
+app.listen(PORT, () => console.log(`✅ WebApp server ${PORT}-portda ishga tushdi!`));

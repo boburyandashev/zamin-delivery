@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+node_modules/
+backups/
+*.log
+*.sql
+*.sql.gz
+/mnt/
